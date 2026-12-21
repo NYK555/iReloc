@@ -5,6 +5,19 @@ name: Build iReloc IPA
 on:
   push:
     branches: [main]
+    paths:
+      - "**/*.swift"
+      - "**/*.h"
+      - "**/*.m"
+      - "**/*.c"
+      - "**/*.plist"
+      - "**/*.strings"
+      - "**/*.xcassets/**"
+      - "**/*.xcprivacy"
+      - "project.yml"
+      - "**/project.pbxproj"
+      - "**/*.sh"
+      - "**/*.py"
   workflow_dispatch:
 
 permissions:
