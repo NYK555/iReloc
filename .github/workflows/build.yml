@@ -1,0 +1,104 @@
+name: Build iReloc IPA
+
+# 本仓库为 copymuse/iReloc 的 fork，代码直接同步自上游。
+# 本工作流：编译未签名 Release IPA → 打 tag v<版本号> → 发布到本仓库 Releases。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ireloc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    # 上游 release.yml 在 v* 标签时也会构建并发布；带标签的提交交给它，避免重复发布。
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -list -project iReloc.xcodeproj
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      # 上游 release.yml 要求仓库 secret。未配置时跳过解码，构建仍然成功，
+      # 只是产物中不内嵌 MFi 签名库（embed_mfi_vault.py 会告警后继续）。
+      - name: Decode MFi-v3 credentials
+        env:
+          MFI_CERT_B64: ${{ secrets.MFI_CERTIFICATE_P7B_B64 }}
+          MFI_KEY_B64: ${{ secrets.MFI_IDENTITY_PK8_B64 }}
+        run: |
+          if [[ -z "$MFI_CERT_B64" || -z "$MFI_KEY_B64" ]]; then
+            echo "::warning::MFI secrets not configured; building without embedded MFi vault."
+            exit 0
+          fi
+          mkdir -p iReloc/Resources/MFi
+          printf '%s' "$MFI_CERT_B64" | base64 --decode > iReloc/Resources/MFi/certificate.p7b
+          printf '%s' "$MFI_KEY_B64" | base64 --decode > iReloc/Resources/MFi/identity.pk8
+
+      - name: Build unsigned IPA
+        run: ./scripts/build_release.sh
+
+      - name: Wipe MFi-v3 credentials from runner
+        if: always()
+        run: rm -f iReloc/Resources/MFi/certificate.p7b iReloc/Resources/MFi/identity.pk8
+
+      - name: Collect metadata
+        run: |
+          IPA=$(ls build/iReloc-v*.ipa | head -1)
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' iReloc/Info.plist)
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' iReloc/Info.plist)
+          SHA256=$(shasum -a 256 "$IPA" | awk '{print $1}')
+          {
+            echo "IPA=$IPA"
+            echo "VERSION=$VERSION"
+            echo "BUILD=$BUILD"
+            echo "SHA256=$SHA256"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload IPA workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iReloc-unsigned-ipa
+          path: build/iReloc-v*.ipa
+          if-no-files-found: error
+
+      - name: Create or update tag
+        run: |
+          TAG="v${VERSION}"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists; reusing it."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "iReloc $TAG (build $BUILD)"
+          git push origin "refs/tags/$TAG"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: iReloc v${{ env.VERSION }}
+          body: |
+            **iReloc ${{ env.VERSION }} (build ${{ env.BUILD }})**
+
+            未签名 IPA（由本仓库 fork 源码编译，未内嵌 MFi 凭据）。
+            安装前需自行签名。
+
+            - SHA-256: `${{ env.SHA256 }}`
+          files: ${{ env.IPA }}
+          fail_on_unmatched_files: true
+          generate_release_notes: true
